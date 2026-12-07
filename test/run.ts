@@ -4,11 +4,6 @@ import JStream, { type Path } from '../src';
 
 /**
  * Tests that a `file` emits `expected` results given a `path`.
- *
- * @param {string} description
- * @param {string} file
- * @param {unknown[]} expected
- * @param {Path} [path]
  */
 export default (
   description: string,
