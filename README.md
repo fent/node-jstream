@@ -5,6 +5,7 @@ Continuously reads in JSON and outputs Javascript objects. Meant to be used with
 [![npm](https://img.shields.io/npm/v/jstream)](https://www.npmjs.com/package/jstream)
 [![Node CI](https://github.com/fent/node-jstream/actions/workflows/nodejs.yml/badge.svg)](https://github.com/fent/node-jstream/actions/workflows/nodejs.yml)
 [![codecov](https://codecov.io/gh/fent/node-jstream/branch/master/graph/badge.svg)](https://codecov.io/gh/fent/node-jstream)
+[![CodSpeed Badge](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/fent/node-jstream)
 
 # Usage
 
