@@ -1,4 +1,5 @@
 import assert from 'node:assert';
+import JStream from '../src';
 import collect from './collect';
 
 describe('Parse path matches inside arrays', () => {
@@ -49,5 +50,14 @@ describe('Parse path matches inside arrays', () => {
     assert.deepEqual(await collect('[{"skip":1},{"keep":2}]', [1]), [
       { keep: 2 },
     ]);
+  });
+
+  it('flushes trailing incomplete UTF-8 bytes as a parse error', async () => {
+    const jstream = new JStream();
+    const errPromise = new Promise<Error>((resolve) => {
+      jstream.once('error', resolve);
+    });
+    jstream.end(Buffer.from([0xc3]));
+    assert.ok((await errPromise) instanceof Error);
   });
 });

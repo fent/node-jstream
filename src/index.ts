@@ -1,4 +1,5 @@
 import { Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import clarinet from 'clarinet';
 
 // @types/clarinet requires a chunk, but clarinet treats it as optional.
@@ -6,6 +7,19 @@ declare module 'clarinet' {
   interface CStream {
     end(chunk?: string): void;
   }
+}
+
+interface ClarinetParser {
+  onkey?: (key: string) => void;
+  onvalue?: (value: unknown) => void;
+  onopenobject?: (key?: string) => void;
+  oncloseobject?: () => void;
+  onopenarray?: () => void;
+  onclosearray?: () => void;
+  onerror?: (err: Error) => void;
+  onend?: () => void;
+  write(chunk: string): void;
+  end(): void;
 }
 
 type PathComparator = JStream.PathComparator;
@@ -63,13 +77,17 @@ class JStream extends Transform {
   static default = JStream;
 
   public parser: clarinet.CStream;
+  private _parser: ClarinetParser;
+  private _decoder = new StringDecoder('utf8');
   private _hasContent = false;
 
   constructor(path?: Path) {
     super({ objectMode: true });
 
     this.parser = clarinet.createStream();
-    const parser = this.parser;
+    const parser = (this.parser as unknown as { _parser: ClarinetParser })
+      ._parser;
+    this._parser = parser;
 
     const objStack: (JsonContainer | null)[] = [];
     const keyStack: (string | number)[] = [];
@@ -149,11 +167,11 @@ class JStream extends Transform {
         }
       };
 
-      parser.on('key', (key: string) => {
+      parser.onkey = (key: string) => {
         if (skipDepth === 0) currKey = key;
-      });
+      };
 
-      parser.on('value', (value: unknown) => {
+      parser.onvalue = (value: unknown) => {
         if (skipDepth > 0) return;
 
         if (currObj !== null) {
@@ -166,12 +184,12 @@ class JStream extends Transform {
           this.push(value);
         }
         if (inArray) (currKey as number)++;
-      });
+      };
 
-      parser.on('openobject', (key?: string) => openContainer(false, key));
-      parser.on('openarray', () => openContainer(true));
-      parser.on('closeobject', closeContainer);
-      parser.on('closearray', closeContainer);
+      parser.onopenobject = (key?: string) => openContainer(false, key);
+      parser.onopenarray = () => openContainer(true);
+      parser.oncloseobject = closeContainer;
+      parser.onclosearray = closeContainer;
     } else {
       const openContainer = (opensArray: boolean, firstKey?: string) => {
         // Don't retain a root array in memory; emit its elements individually.
@@ -203,11 +221,11 @@ class JStream extends Transform {
         }
       };
 
-      parser.on('key', (key: string) => {
+      parser.onkey = (key: string) => {
         currKey = key;
-      });
+      };
 
-      parser.on('value', (value: unknown) => {
+      parser.onvalue = (value: unknown) => {
         if (currObj !== null) {
           setValue(currObj, currKey, value);
         } else if (value !== null) {
@@ -215,22 +233,30 @@ class JStream extends Transform {
           this.push(value);
         }
         if (inArray) (currKey as number)++;
-      });
+      };
 
-      parser.on('openobject', (key?: string) => openContainer(false, key));
-      parser.on('openarray', () => openContainer(true));
-      parser.on('closeobject', closeContainer);
-      parser.on('closearray', closeContainer);
+      parser.onopenobject = (key?: string) => openContainer(false, key);
+      parser.onopenarray = () => openContainer(true);
+      parser.oncloseobject = closeContainer;
+      parser.onclosearray = closeContainer;
     }
 
-    parser.on('error', (err: Error) => {
+    parser.onerror = (err: Error) => {
       this.readable = false;
       (this as { writable: boolean }).writable = false;
-      parser.emit = () => false;
+      parser.onkey =
+        parser.onvalue =
+        parser.onopenobject =
+        parser.oncloseobject =
+        parser.onopenarray =
+        parser.onclosearray =
+        parser.onerror =
+        parser.onend =
+          undefined;
       this.emit('error', err);
-    });
+    };
 
-    parser.on('end', this.push.bind(this, null));
+    parser.onend = this.push.bind(this, null);
   }
 
   // Expose `MAX_BUFFER_LENGTH` from parsing module.
@@ -246,9 +272,15 @@ class JStream extends Transform {
    * Ends the parser so it can report truncated input.
    */
   override _flush(callback: (err?: Error | null) => void): void {
+    const rest = this._decoder.end();
+    if (rest) {
+      // Incomplete multi-byte UTF-8 bytes decode to U+FFFD (non-whitespace).
+      this._hasContent = true;
+      this._parser.write(rest);
+    }
     // An empty or whitespace-only stream is not a truncated document.
     if (this._hasContent) {
-      this.parser.end();
+      this._parser.end();
     }
     callback();
   }
@@ -261,12 +293,11 @@ class JStream extends Transform {
     _encoding: BufferEncoding,
     callback: (err?: Error | null) => void,
   ): void {
+    const str = typeof chunk === 'string' ? chunk : this._decoder.write(chunk);
     if (!this._hasContent) {
-      this._hasContent = /\S/.test(chunk.toString());
+      this._hasContent = /\S/.test(str);
     }
-    (
-      this.parser as unknown as { write: (chunk: Buffer | string) => void }
-    ).write(chunk);
+    this._parser.write(str);
     callback(null);
   }
 }
