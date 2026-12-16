@@ -40,4 +40,14 @@ describe('Parse path matches inside arrays', () => {
     assert.deepEqual(await collect('{"a":1,"a":2,"a":3}', [regexp]), [1, 2, 3]);
     assert.equal(regexp.lastIndex, 0);
   });
+
+  it('skips deeply nested non-matching subtrees without losing sibling matches', async () => {
+    assert.deepEqual(
+      await collect('{"skip":{"nested":{"deep":[1,2]}},"keep":42}', ['keep']),
+      [42],
+    );
+    assert.deepEqual(await collect('[{"skip":1},{"keep":2}]', [1]), [
+      { keep: 2 },
+    ]);
+  });
 });

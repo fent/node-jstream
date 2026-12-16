@@ -13,23 +13,10 @@ type Path = JStream.Path;
 type JsonRecord = JStream.JsonRecord;
 type JsonContainer = JStream.JsonContainer;
 
-interface StackItem {
-  obj: JsonContainer;
-  key: string | number;
-  inArray?: boolean;
-  path?: boolean;
-}
-
 /**
  * Compare a key against a string, Number, RegExp, Boolean, or Function.
  */
-const match = (
-  key: string | number,
-  comparator: PathComparator | undefined,
-): boolean => {
-  if (comparator === undefined) {
-    return false;
-  }
+const match = (key: string | number, comparator: PathComparator): boolean => {
   switch (typeof comparator) {
     case 'string':
     case 'number':
@@ -83,13 +70,15 @@ class JStream extends Transform {
 
     this.parser = clarinet.createStream();
     const parser = this.parser;
-    const stack: StackItem[] = [];
-    let currObj: JsonContainer = {};
+
+    const objStack: (JsonContainer | null)[] = [];
+    const keyStack: (string | number)[] = [];
+    const inArrayStack: boolean[] = [];
+
+    let currObj: JsonContainer | null = null;
     let currKey: string | number = 'root';
-    let inArray: boolean | undefined;
-    let pathMatch = true;
-    let parentPathMatch = true;
-    let comparator: PathComparator | undefined;
+    let inArray = false;
+    let depth = 0;
 
     if (path) {
       // Check path types.
@@ -109,93 +98,130 @@ class JStream extends Transform {
         }
       }
 
-      // Add some listeners only if path is given.
-      const onvaluepath = (value: unknown) => {
-        if (
-          // `push(null)` ends the stream, so a matched null can't be emitted.
+      const pathLen = path.length;
+      let skipDepth = 0;
+
+      const openContainer = (opensArray: boolean, firstKey?: string) => {
+        if (skipDepth > 0) {
+          skipDepth++;
+          return;
+        }
+
+        // Above the target depth, skip subtrees that don't match the path.
+        if (depth > 0 && depth <= pathLen && !match(currKey, path[depth - 1])) {
+          if (inArray) (currKey as number)++;
+          skipDepth = 1;
+          return;
+        }
+
+        let nextObj: JsonContainer | null = null;
+        if (depth >= pathLen) {
+          nextObj = opensArray ? [] : {};
+          if (currObj !== null) {
+            setValue(currObj, currKey, nextObj);
+          }
+        }
+
+        objStack[depth] = currObj;
+        keyStack[depth] = inArray ? (currKey as number) + 1 : currKey;
+        inArrayStack[depth] = inArray;
+        depth++;
+
+        currObj = nextObj;
+        currKey = opensArray ? 0 : (firstKey ?? currKey);
+        inArray = opensArray;
+      };
+
+      const closeContainer = () => {
+        if (skipDepth > 0) {
+          skipDepth--;
+          return;
+        }
+
+        const closed = currObj;
+        depth--;
+        currObj = objStack[depth];
+        currKey = keyStack[depth];
+        inArray = inArrayStack[depth];
+
+        if (depth === pathLen) {
+          this.push(closed);
+        }
+      };
+
+      parser.on('key', (key: string) => {
+        if (skipDepth === 0) currKey = key;
+      });
+
+      parser.on('value', (value: unknown) => {
+        if (skipDepth > 0) return;
+
+        if (currObj !== null) {
+          setValue(currObj, currKey, value);
+        } else if (
           value !== null &&
-          pathMatch &&
-          stack.length === path.length &&
-          match(currKey, comparator)
+          depth === pathLen &&
+          match(currKey, path[pathLen - 1])
         ) {
           this.push(value);
         }
+        if (inArray) (currKey as number)++;
+      });
+
+      parser.on('openobject', (key?: string) => openContainer(false, key));
+      parser.on('openarray', () => openContainer(true));
+      parser.on('closeobject', closeContainer);
+      parser.on('closearray', closeContainer);
+    } else {
+      const openContainer = (opensArray: boolean, firstKey?: string) => {
+        // Don't retain a root array in memory; emit its elements individually.
+        const nextObj: JsonContainer | null =
+          depth === 0 && opensArray ? null : opensArray ? [] : {};
+        if (currObj !== null && nextObj !== null) {
+          setValue(currObj, currKey, nextObj);
+        }
+
+        objStack[depth] = currObj;
+        keyStack[depth] = inArray ? (currKey as number) + 1 : currKey;
+        inArrayStack[depth] = inArray;
+        depth++;
+
+        currObj = nextObj;
+        currKey = opensArray ? 0 : (firstKey ?? currKey);
+        inArray = opensArray;
       };
 
-      const onopenpath = () => {
-        const isMatch = match(currKey, comparator);
+      const closeContainer = () => {
+        const closed = currObj;
+        depth--;
+        currObj = objStack[depth];
+        currKey = keyStack[depth];
+        inArray = inArrayStack[depth];
 
-        // Containers below the matched depth don't affect the match.
-        if (stack.length <= path.length) {
-          if (stack.length) {
-            parentPathMatch = pathMatch = parentPathMatch && isMatch;
-          }
-
-          comparator = path[stack.length];
+        if (closed !== null && (depth === 0 || (depth === 1 && inArray))) {
+          this.push(closed);
         }
       };
 
-      parser.on('value', onvaluepath);
-      parser.on('openobject', onopenpath);
-      parser.on('openarray', onopenpath);
-    }
-
-    parser.on('value', (value: unknown) => {
-      setValue(currObj, currKey, value);
-      if (inArray) {
-        (currKey as number)++;
-      }
-    });
-
-    parser.on('key', (key: string) => {
-      currKey = key;
-    });
-
-    const enterContainer = (
-      obj: JsonContainer,
-      nextKey: string | number,
-      opensArray: boolean,
-    ) => {
-      stack.push({
-        obj: currObj,
-        key: typeof currKey === 'number' && inArray ? currKey + 1 : currKey,
-        inArray,
-        path: pathMatch,
+      parser.on('key', (key: string) => {
+        currKey = key;
       });
 
-      currObj = obj;
-      currKey = nextKey;
-      inArray = opensArray;
-    };
+      parser.on('value', (value: unknown) => {
+        if (currObj !== null) {
+          setValue(currObj, currKey, value);
+        } else if (value !== null) {
+          // Inside a root array: emit primitive elements directly.
+          this.push(value);
+        }
+        if (inArray) (currKey as number)++;
+      });
 
-    const onopenobject = (key?: string) => {
-      // clarinet passes the object's first child key, or nothing when the
-      // object is empty, so the container type comes from the event.
-      const obj: JsonContainer = {};
-      setValue(currObj, currKey, obj);
-      enterContainer(obj, key ?? currKey, false);
-    };
-
-    const onopenarray = () => {
-      const obj: JsonContainer = [];
-      setValue(currObj, currKey, obj);
-      enterContainer(obj, 0, true);
-    };
-
-    const onclose = () => {
-      const current = stack.pop() as StackItem;
-      currObj = current.obj;
-      currKey = current.key;
-      inArray = current.inArray;
-      parentPathMatch = stack.length
-        ? Boolean(stack[stack.length - 1].path)
-        : true;
-    };
-
-    parser.on('openobject', onopenobject);
-    parser.on('closeobject', onclose);
-    parser.on('openarray', onopenarray);
-    parser.on('closearray', onclose);
+      parser.on('openobject', (key?: string) => openContainer(false, key));
+      parser.on('openarray', () => openContainer(true));
+      parser.on('closeobject', closeContainer);
+      parser.on('closearray', closeContainer);
+    }
 
     parser.on('error', (err: Error) => {
       this.readable = false;
@@ -205,45 +231,6 @@ class JStream extends Transform {
     });
 
     parser.on('end', this.push.bind(this, null));
-
-    if (path) {
-      const onclosepath = () => {
-        if (pathMatch && stack.length === path.length) {
-          // A closed container in an array is stored at the index before the
-          // parent's next key.
-          const key = inArray ? (currKey as number) - 1 : currKey;
-          this.push((currObj as JsonRecord)[key]);
-        }
-        comparator = path[stack.length - 1];
-      };
-
-      parser.on('closeobject', onclosepath);
-      parser.on('closearray', onclosepath);
-    } else {
-      // If `path` is not given, emit a full root object, or every element of
-      // a root array, as it finishes parsing.
-      const pushCompleted = () => {
-        if (!stack.length || (stack.length === 1 && inArray)) {
-          const key = inArray ? (currKey as number) - 1 : currKey;
-          this.push((currObj as JsonRecord)[key]);
-        }
-      };
-      parser.on('closeobject', pushCompleted);
-
-      parser.on('closearray', () => {
-        // Elements of a root array, but not the root array itself.
-        if (stack.length === 1 && inArray) {
-          this.push((currObj as JsonRecord)[(currKey as number) - 1]);
-        }
-      });
-
-      parser.on('value', (value: unknown) => {
-        // `push(null)` ends the stream, so null elements are skipped.
-        if (value !== null && stack.length === 1 && inArray) {
-          this.push(value);
-        }
-      });
-    }
   }
 
   // Expose `MAX_BUFFER_LENGTH` from parsing module.
